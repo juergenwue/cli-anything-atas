@@ -1,0 +1,16 @@
+{
+  "name": "cli-anything-atas",
+  "display_name": "ATAS",
+  "version": "0.1.0",
+  "description": "Scaffold, cross-compile (.NET 8 Windows targeting), deploy, and introspect ATAS custom indicators from Linux via SSH. Read-only prevol.db querying included. Agent-native CLI with structured JSON output.",
+  "requires": "Linux/macOS dev host with .NET 8 SDK + Windows target with ATAS and OpenSSH",
+  "homepage": "https://www.atas.net",
+  "source_url": "https://github.com/juergenwue/cli-anything-atas",
+  "install_cmd": "pip install cli-anything-atas",
+  "entry_point": "cliatas",
+  "skill_md": "https://raw.githubusercontent.com/juergenwue/cli-anything-atas/main/SKILL.md",
+  "category": "trading",
+  "contributors": [
+    { "name": "juergenwue", "url": "https://github.com/juergenwue" }
+  ]
+}
