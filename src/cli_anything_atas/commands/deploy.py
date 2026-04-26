@@ -1,22 +1,64 @@
-"""`cliatas deploy` - build, SCP DLL, optional cache-bust.
+"""`cliatas deploy` — build, SCP DLL to one or more ATAS targets.
 
-Safety: refuses to touch the VM while ATAS is running unless --force is given.
+Safety: refuses to touch a target while ATAS is running unless --force.
+Build runs once locally; deploy + verify run per target (parallel by default).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import click
 
-from .. import ssh
+from cli_anything_core.ssh_powershell import (
+    scp_to_powershell,
+    ssh_powershell,
+)
+from cli_anything_core.targets import Target
+
+from .. import config, ssh
 from ..backend import build as build_be
-from ..backend import deploy as deploy_be
-from ..output import emit_error, emit_ok
+from ..multi import dispatch, resolve_targets
+from ..output import emit_error
 
 
-@click.command("deploy", help="Build + SCP an ATAS indicator DLL to the VM.")
+def _stat_remote_dll(client, dir_expr: str, dll_name: str) -> dict[str, Any] | None:
+    script = (
+        f'$f = Join-Path {dir_expr} "{dll_name}"; '
+        "if (Test-Path $f) { "
+        "$i = Get-Item $f; "
+        "Write-Output (\"$($i.Length)`t$($i.LastWriteTime.ToString('o'))\") "
+        "} else { Write-Output 'MISSING' }"
+    )
+    out = ssh_powershell(client, script)
+    if out.strip() == "MISSING" or "\t" not in out:
+        return None
+    size, mtime = out.split("\t", 1)
+    return {"size_bytes": int(size), "mtime": mtime}
+
+
+def _clear_cache(client) -> str:
+    script = (
+        '$cache = (Join-Path $env:LOCALAPPDATA "ATAS\\Cache"); '
+        "if (Test-Path $cache) { "
+        "$files = Get-ChildItem $cache -Recurse -File -ErrorAction SilentlyContinue; "
+        "$count = ($files | Measure-Object).Count; "
+        "Remove-Item (Join-Path $cache '*') -Force -Recurse -ErrorAction SilentlyContinue; "
+        "Write-Output \"cleared:$count\" "
+        "} else { Write-Output 'missing' }"
+    )
+    return ssh_powershell(client, script)
+
+
+@click.command("deploy", help="Build + SCP an ATAS indicator DLL to one or more targets.")
 @click.argument("name")
+@click.option(
+    "--target",
+    "target_pattern",
+    default=None,
+    help="Target selector: name, glob, comma list, @group, or 'all'.",
+)
 @click.option(
     "--skip-build",
     is_flag=True,
@@ -33,26 +75,42 @@ from ..output import emit_error, emit_ok
     help="Proceed even if ATAS is running (dangerous: may crash charts).",
 )
 @click.option("--verify/--no-verify", default=True, help="Compare local vs remote size.")
+@click.option("--sequential", is_flag=True, default=False)
 @click.option("--json", "json_mode", is_flag=True)
 def deploy_cmd(
     name: str,
+    target_pattern: str | None,
     skip_build: bool,
     clear_cache: bool,
     force: bool,
     verify: bool,
+    sequential: bool,
     json_mode: bool,
 ) -> None:
-    running = ssh.atas_is_running()
-    if running and not force:
-        emit_error(
-            code="atas_running",
-            message=(
-                "ATAS is running on the VM. Deploying a DLL can crash active "
-                "indicators. Pass --force to proceed anyway."
-            ),
-            json_mode=json_mode,
-            details={"atas_running": True},
-        )
+    targets = resolve_targets(target_pattern, platform="atas", json_mode=json_mode)
+
+    # Pre-flight: ATAS-running gate per target (legacy single-target semantics
+    # surface code="atas_running" if ANY target has ATAS running).
+    if not force:
+        running_targets: list[str] = []
+        for t in targets:
+            client = ssh.make_client(t)
+            try:
+                if ssh.atas_is_running(client):
+                    running_targets.append(t.name)
+            except ssh.SshError:
+                # Probe failed — leave decision to the per-target runner.
+                pass
+        if running_targets:
+            emit_error(
+                code="atas_running",
+                message=(
+                    "ATAS is running on: "
+                    f"{', '.join(running_targets)}. Pass --force to proceed anyway."
+                ),
+                json_mode=json_mode,
+                details={"running_targets": running_targets},
+            )
 
     csproj = build_be.find_csproj(name)
     if csproj is None:
@@ -62,11 +120,10 @@ def deploy_cmd(
             json_mode=json_mode,
         )
 
-    dll_path: Path | None = None
+    dll_path: Path
     build_info: dict | None = None
 
     if skip_build:
-        # Locate the existing DLL without rebuilding
         from ..backend import indicator as ind
 
         found = ind.find_local_dll(csproj.parent)
@@ -96,56 +153,43 @@ def deploy_cmd(
             )
         dll_path = Path(result.dll_path)
 
-    try:
-        remote_dir = deploy_be.deploy_dll(dll_path)
-    except ssh.SshError as e:
-        emit_error(code="scp_failed", message=str(e), json_mode=json_mode)
+    local_size = dll_path.stat().st_size
+    tf = config.targets()
+    subdirs = tf.platform_subdirs("atas")
 
-    data: dict = {
-        "name": name,
-        "dll": dll_path.name,
-        "atas_was_running": running,
-        "remote_dir": remote_dir,
-        "verified": False,
-    }
-    if build_info is not None:
-        data["build"] = build_info
+    def _runner(client, t: Target) -> dict[str, Any]:
+        if t.os != "windows":
+            raise ssh.SshError(f"target {t.name!r} is not a Windows target (os={t.os!r})")
 
-    if verify:
-        stat = deploy_be.stat_remote_dll(dll_path.name)
-        if stat is None:
-            emit_error(
-                code="verify_failed",
-                message="DLL not found on VM after SCP.",
-                json_mode=json_mode,
-                details=data,
-            )
-        data["remote_stat"] = stat
-        local_size = dll_path.stat().st_size
-        data["local_size_bytes"] = local_size
-        if stat["size_bytes"] != local_size:
-            emit_error(
-                code="size_mismatch",
-                message=(
+        dir_expr = t.remote_dir("atas", "indicator", subdirs)
+        remote_expr = f"(Join-Path {dir_expr} '{dll_path.name}')"
+        remote_dir = scp_to_powershell(client, dll_path, remote_expr)
+
+        entry: dict[str, Any] = {
+            "name": name,
+            "dll": dll_path.name,
+            "remote_dir": remote_dir,
+            "verified": False,
+            "local_size_bytes": local_size,
+        }
+
+        if verify:
+            stat = _stat_remote_dll(client, dir_expr, dll_path.name)
+            if stat is None:
+                raise ssh.SshError("DLL not found on target after SCP.")
+            entry["remote_stat"] = stat
+            if stat["size_bytes"] != local_size:
+                raise ssh.SshError(
                     f"Size mismatch: local {local_size} vs remote {stat['size_bytes']}."
-                ),
-                json_mode=json_mode,
-                details=data,
-            )
-        data["verified"] = True
+                )
+            entry["verified"] = True
 
-    if clear_cache:
-        if running and not force:
-            # Already gated above, but stay defensive.
-            emit_error(
-                code="atas_running",
-                message="Refusing to clear cache while ATAS is running.",
-                json_mode=json_mode,
-                details=data,
-            )
-        try:
-            data["cache_cleared"] = deploy_be.clear_cache()
-        except ssh.SshError as e:
-            data["cache_clear_error"] = str(e)
+        if clear_cache:
+            entry["cache_cleared"] = _clear_cache(client)
 
-    emit_ok(data, json_mode=json_mode)
+        if build_info is not None:
+            entry["build"] = build_info
+
+        return entry
+
+    dispatch(targets, _runner, sequential=sequential, json_mode=json_mode)
