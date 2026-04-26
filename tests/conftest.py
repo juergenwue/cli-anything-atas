@@ -180,13 +180,25 @@ def fake_ssh(monkeypatch: pytest.MonkeyPatch) -> FakeSsh:
         except AssertionError:
             return remote_expr
 
+    def _ssh_ok(client):  # noqa: ANN001
+        try:
+            return _ssh_powershell(client, "Write-Output 'OK'", timeout=10) == "OK"
+        except Exception:
+            return False
+
     monkeypatch.setattr(core_ps, "ssh_powershell", _ssh_powershell)
     monkeypatch.setattr(core_ps, "resolve_powershell_path", _resolve)
     monkeypatch.setattr(core_ps, "scp_to_powershell", _scp_to)
     monkeypatch.setattr(core_ps, "scp_from_powershell", _scp_from)
+    monkeypatch.setattr(core_ps, "ssh_ok_powershell", _ssh_ok)
 
     # Patch from-imports inside command modules.
-    for mod_name in ("cli_anything_atas.commands.deploy",):
+    for mod_name in (
+        "cli_anything_atas.commands.deploy",
+        "cli_anything_atas.commands.vm_ping",
+        "cli_anything_atas.commands.status",
+        "cli_anything_atas.commands.list",
+    ):
         import importlib
 
         mod = importlib.import_module(mod_name)
@@ -194,5 +206,7 @@ def fake_ssh(monkeypatch: pytest.MonkeyPatch) -> FakeSsh:
             monkeypatch.setattr(mod, "ssh_powershell", _ssh_powershell)
         if hasattr(mod, "scp_to_powershell"):
             monkeypatch.setattr(mod, "scp_to_powershell", _scp_to)
+        if hasattr(mod, "ssh_ok_powershell"):
+            monkeypatch.setattr(mod, "ssh_ok_powershell", _ssh_ok)
 
     return fake

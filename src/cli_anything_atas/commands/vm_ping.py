@@ -1,22 +1,38 @@
-"""`cliatas vm-ping` - quick connectivity probe."""
+"""`cliatas vm-ping` - quick connectivity probe across one or more targets."""
 
 from __future__ import annotations
 
+from typing import Any
+
 import click
 
-from .. import ssh
-from ..output import emit_ok
+from cli_anything_core.ssh_powershell import ssh_ok_powershell
+from cli_anything_core.targets import Target
+
+from ..multi import dispatch, resolve_targets
 
 
-@click.command("vm-ping", help="TCP + SSH reachability probe against the ATAS host.")
+@click.command("vm-ping", help="TCP + SSH reachability probe against one or more ATAS targets.")
+@click.option(
+    "--target",
+    "target_pattern",
+    default=None,
+    help="Target selector: name, glob, comma list, @group, or 'all'.",
+)
+@click.option("--sequential", is_flag=True, default=False)
 @click.option("--json", "json_mode", is_flag=True)
-def vm_ping(json_mode: bool) -> None:
-    data = {
-        "host": ssh.config.ATAS_HOST,
-        "user": ssh.config.ATAS_USER,
-        "tcp_reachable": ssh.ping_vm(),
-        "ssh_ok": False,
-    }
-    if data["tcp_reachable"]:
-        data["ssh_ok"] = ssh.ssh_ok()
-    emit_ok(data, json_mode=json_mode)
+def vm_ping(
+    target_pattern: str | None,
+    sequential: bool,
+    json_mode: bool,
+) -> None:
+    targets = resolve_targets(target_pattern, platform="atas", json_mode=json_mode)
+
+    def _runner(client, t: Target) -> dict[str, Any]:
+        tcp = client.ping()
+        ssh_ok = False
+        if tcp:
+            ssh_ok = ssh_ok_powershell(client) if t.os == "windows" else client.ok()
+        return {"user": t.user, "tcp_reachable": tcp, "ssh_ok": ssh_ok}
+
+    dispatch(targets, _runner, sequential=sequential, json_mode=json_mode)

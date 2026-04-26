@@ -107,17 +107,19 @@ def test_envelope_error_validates() -> None:
 # ---------------------------------------------------------------------------
 
 def test_vm_ping_reports_reachable(fake_ssh) -> None:
+    fake_ssh.on(r"Write-Output 'OK'", "OK")
     runner = CliRunner()
     result = runner.invoke(cli, ["vm-ping", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output.splitlines()[-1])
     assert payload["status"] == "ok"
-    assert payload["data"]["tcp_reachable"] is True
-    assert payload["data"]["ssh_ok"] is True
+    entry = payload["data"]["targets"][0]
+    assert entry["tcp_reachable"] is True
+    assert entry["ssh_ok"] is True
 
 
 def test_status_with_atas_stopped(fake_ssh) -> None:
-    # vm.probe calls ssh_powershell("Get-Process ATAS...") and expects JSON.
+    fake_ssh.on(r"Write-Output 'OK'", "OK")
     fake_ssh.on(r"Get-Process -Name 'ATAS", "")  # no output -> not running
     fake_ssh.on(r"Get-ChildItem", "")  # empty deployed list
     runner = CliRunner()
@@ -125,11 +127,13 @@ def test_status_with_atas_stopped(fake_ssh) -> None:
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output.splitlines()[-1])
     assert payload["status"] == "ok"
-    assert payload["data"]["atas_running"] is False
-    assert payload["data"]["deployed_dlls"] == []
+    entry = payload["data"]["targets"][0]
+    assert entry["atas_running"] is False
+    assert entry["deployed_dlls"] == []
 
 
 def test_status_with_atas_running(fake_ssh) -> None:
+    fake_ssh.on(r"Write-Output 'OK'", "OK")
     fake_ssh.on(
         r"Get-Process -Name 'ATAS",
         json.dumps({"Name": "ATAS", "Id": 1234, "MemoryMB": 512, "StartTime": "2026-04-24 09:00"}),
@@ -142,10 +146,10 @@ def test_status_with_atas_running(fake_ssh) -> None:
     result = runner.invoke(cli, ["status", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output.splitlines()[-1])
-    data = payload["data"]
-    assert data["atas_running"] is True
-    assert data["atas_processes"][0]["Id"] == 1234
-    assert data["deployed_dlls"][0]["name"] == "JK-ATAS-Demo.dll"
+    entry = payload["data"]["targets"][0]
+    assert entry["atas_running"] is True
+    assert entry["atas_processes"][0]["Id"] == 1234
+    assert entry["deployed_dlls"][0]["name"] == "JK-ATAS-Demo.dll"
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +180,8 @@ def test_list_deployed_parses_vm_entries(fake_ssh) -> None:
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output.splitlines()[-1])
     assert payload["status"] == "ok"
-    assert payload["data"]["count"] == 2
+    entry = payload["data"]["targets"][0]
+    assert entry["count"] == 2
 
 
 def test_list_local_uses_indicators_root(tmp_path: Path, monkeypatch) -> None:
